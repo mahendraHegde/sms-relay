@@ -25,7 +25,14 @@ The reader's keys are generated in the browser and handed to the phone in the pa
 code. The phone's public keys reach the reader in a `pair` envelope; the user confirms
 by comparing the fingerprint shown on both screens **and confirming on both devices**. Until
 the user confirms on the phone, it forwards nothing and accepts no command (it only repeats its
-`pair` announcement), so a pairing code swapped on its way to the phone gains nothing.
+`pair` announcement).
+
+Every pairing (and unpairing) gives the phone a new identity, drawn after the pasted code has fixed
+the reader's keys. Someone who swaps the code on its way to the phone therefore cannot choose keys
+whose fingerprint collides with the phone's (about 2^40 work for 80 bits); matching it takes a
+second preimage (2^80). The reader never replaces the phone identity shown on its pairing screen:
+if a second, different identity answers the same code, it confirms neither and replaces the code at
+once (new reader keys, same broker settings), so answers to the old one no longer decrypt.
 
 Fingerprint: first 10 bytes of
 `SHA-256(phoneSig || phoneEnc || readerSig || readerEnc)`, hex, grouped by 4.
@@ -94,9 +101,14 @@ Every command has `cmd` (random 128-bit hex id) and `ts` (ms).
 | `revoke`   | `nums` | remove numbers from the allowlist (proposed or approved) |
 
 Phone-side checks on every command: signature by the paired reader key, `ts` not
-older than 7 days and not more than 1 day ahead. `delete`, `backfill`, `rebroker`, `rules`, `approve` and `revoke` are
-idempotent by `cmd`: a repeat returns the stored result instead of acting again. Results
-are kept 9 days, longer than any command can stay acceptable (7 days + 1 day skew).
+older than 7 days and not more than 1 day ahead. `delete`, `backfill`, `rebroker`, `rules`,
+`approve` and `revoke` are idempotent by `cmd`: a repeat returns the stored result instead of
+acting again. The results of the last 2000 such commands are kept, by count rather than age, so a
+replay of one of them is answered from the log whatever the phone's clock says (by age, a clock
+set back could bring a long-pruned command into its window again). Only the reader can push a
+result out of the log, by sending 2000 newer commands. What remains: a command the broker held back
+and never delivered can still run late if the phone's clock is set back far enough; it is the
+reader's own signed command, and rules, approvals and moves carry their own checks.
 A delete only removes a row whose provider id and identity hash (sender, text and receive
 time) still match what was recorded when the SMS was forwarded; otherwise it reports `mismatch`.
 
@@ -111,14 +123,39 @@ time) still match what was recorded when the SMS was forwarded; otherwise it rep
 - Every accepted hello runs an outbox pass, but each un-acked envelope is sent at most once per
   10 minutes. Reconnects and the 6-hourly watchdog send only envelopes never
   sent before. A new SMS is sent once immediately.
-- The command log is pruned against the newest command `ts` seen, not only the phone's clock,
-  so a clock pushed forward cannot make still-valid commands replayable.
 - Keep-alive is adaptive (4 up to 55 minutes on Wi-Fi, up to 28 on mobile data, 15 on battery),
   learned per network, and pings are alarm-driven; see Heartbeat.kt.
 - Reconnect attempts back off (1, 2, 5, 10, 15, 30 minutes) after failures or drops that never
-  carried traffic. A network change, or the network regaining internet access (validated), tries
-  at once. An incoming SMS may also cut the backoff short, but at most once per max(2 minutes,
-  half the current backoff), so SMS senders cannot drive frequent reconnects.
+  carried a ping or a fresh hello from the reader and lasted under 10 minutes (other commands do
+  not count: the broker could replay them). A network change, or the network regaining internet
+  access (validated), tries at once; if one of these (or "Restart relay") arrives while an attempt
+  is under way and that attempt fails, one more attempt follows at once instead of a backoff step.
+  An incoming SMS may also cut the backoff short (or replace an attempt that hangs), but at most
+  once per max(2 minutes, half the current backoff) since the last attempt started, and never
+  adds such an extra attempt, so SMS senders cannot drive frequent reconnects.
+- An incoming SMS while connected but with nothing received from the broker for 3 minutes sends
+  one extra ping; no answer within 30 s means the path died silently, and the phone reconnects
+  instead of waiting for the next keep-alive. Any connection check (an alarm, a network change,
+  "Restart relay") that finds the broker silent for longer than 1.5 keep-alives plus a minute
+  (past the broker's own deadline) reconnects too.
+- Publishes waiting 20 s with no acknowledgement mean the connection is dead: the phone reconnects
+  at once. If the next connection stalls too without a single acknowledgement in between (a
+  broker withholding them, or a link slower than that), it waits 1, 2, 5, 10, 15, then 30
+  minutes before each further reconnect instead. An acknowledgement that arrives in time, or a
+  move to another broker, starts the count over.
+- The phone drops the connection (normal reconnect and backoff follow) on anything a broker must
+  not send it: packets over 80 KiB, client-only packet types, QoS 2 publishes and their flow
+  packets (PUBREC, PUBREL, PUBCOMP) and UNSUBACK (it publishes and subscribes at QoS 1 and never
+  unsubscribes), a PUBLISH for any topic but its own down topic, more than 600 publishes in a
+  minute, or a packet header that stalls halfway (over a second between its bytes). Each of these
+  would otherwise let a broker crash it or make it queue replies until memory runs out. MQTT
+  3.1.1 only; no fallback to 3.1.
+- The reader sends a hello on every (re)connect, but no sooner than 15 s after the previous one,
+  so a flapping reader connection cannot wake the phone every few seconds.
+- The reader sends at most 25 of its pending commands per hello (oldest first), and a new command
+  at once only while at most that many wait and every older one has gone out (so a newer rule set
+  cannot overtake an older one): the phone queues at most 32 commands, and a bulk delete of many
+  thousand messages must not reach the 600-a-minute cap above.
 
 ## Moving to another broker
 

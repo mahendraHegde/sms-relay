@@ -90,6 +90,19 @@ class PhoneCoreTest {
         assertEquals(0, store.unackedCount())
     }
 
+    @Test fun onlyAFreshHelloProvesThePath() {
+        val hello = cmd("hello").second
+        assertTrue(PhoneCore.provesPath(core.onDown(hello)))
+        assertFalse(PhoneCore.provesPath(core.onDown(hello))) // the broker replaying it
+        val ack = cmd("ack") { put("ids", JSONArray()); put("gens", JSONArray()) }.second
+        assertNotNull(core.onDown(ack)) // a valid command...
+        assertNotNull(core.onDown(ack)) // ...that a replay repeats harmlessly...
+        assertFalse(PhoneCore.provesPath(core.onDown(ack))) // ...so it proves nothing
+        val rules = cmd("rules") { put("set", JSONObject().put("version", 1).put("rules", JSONArray())) }.second
+        assertFalse(PhoneCore.provesPath(core.onDown(rules)))
+        assertFalse(PhoneCore.provesPath(core.onDown("not an envelope".toByteArray())))
+    }
+
     @Test fun helloIsAnsweredWithAStatusNamingIt() {
         val (c, env) = cmd("hello")
         core.onDown(env)
@@ -645,11 +658,43 @@ class PhoneCoreTest {
         core.onDown(del)
         val realNow = clock
         clock += 30L * 86_400_000L // spoofed time
-        core.onConnected() // prune runs against min(now, newest command ts)
+        core.onConnected() // prunes the log, by count: no clock decides what is dropped
         clock = realNow + 3_600_000L // time restored
         net.sent.clear()
         core.onDown(del) // replay within its 7 days: answered from the log, not executed again
         assertEquals("deleted", upMessages().first { it.optString("t") == "result" }.getJSONObject("res").getString(id))
+    }
+
+    @Test fun anExecutedCommandIsNeverRunAgainWhateverTheClock() {
+        receive("A", "one")
+        val id = upMessages().first { it.optString("t") == "sms" }.getString("id")
+        val (_, del) = cmd("delete") { put("ids", JSONArray(listOf(id))) }
+        core.onDown(del)
+        assertEquals(1, sms.deletes)
+        clock += 10L * 86_400_000L
+        core.onDown(cmd("hello").second) // the reader stays in touch
+        core.onConnected() // prunes the command log
+        clock -= 4L * 86_400_000L // spoofed time: the delete is inside its 7-day window again
+        net.sent.clear()
+        core.onDown(del) // recorded by the broker, replayed now
+        // Answered from the log ("deleted"); run afresh it would report "absent".
+        assertEquals("deleted", upMessages().first { it.optString("t") == "result" }.getJSONObject("res").getString(id))
+    }
+
+    @Test fun theCommandLogKeepsManyResultsAndIsPrunedByCount() {
+        assertTrue("years of ordinary use", PhoneCore.CMD_KEEP >= 1000)
+        repeat(3) { receive("A", "m$it") }
+        val ids = upMessages().filter { it.optString("t") == "sms" }.map { it.getString("id") }
+        val dels = ids.map { id -> cmd("delete") { put("ids", JSONArray(listOf(id))) }.second }
+        dels.forEach { core.onDown(it) }
+        assertEquals(3, sms.deletes)
+        core.onConnected()
+        assertEquals(PhoneCore.CMD_KEEP, store.prunedTo)
+        net.sent.clear()
+        dels.forEach { core.onDown(it) } // every one still answered from the log, none run again
+        val results = upMessages().filter { it.optString("t") == "result" }
+        assertEquals(3, results.size)
+        ids.forEachIndexed { i, id -> assertEquals("deleted", results[i].getJSONObject("res").getString(id)) }
     }
 
     @Test fun watchdogNeverResendsInBulk() {
@@ -815,7 +860,6 @@ class PhoneCoreTest {
     }
 
     @Test fun commandLogOutlivesTheAcceptanceWindow() {
-        assertTrue(PhoneCore.CMD_RETENTION_MS > PhoneCore.MAX_AGE_MS + PhoneCore.MAX_SKEW_MS)
         receive("A", "one")
         val id = upMessages().first { it.optString("t") == "sms" }.getString("id")
         // Reader clock ahead by almost a day: still accepted, and valid for ~8 more days.
@@ -919,7 +963,7 @@ class PhoneCoreTest {
 
     class FakeStore : RelayStore {
         val recs = linkedMapOf<String, MsgRecord>()
-        private val cmds = mutableMapOf<String, Pair<String, Long>>()
+        private val cmds = linkedMapOf<String, Pair<String, Long>>() // in order of saving, like the cmds table's rowid
         private val meta = mutableMapOf<String, String>()
         override fun insert(rec: MsgRecord) { recs[rec.id] = rec }
         override fun get(id: String) = recs[id]
@@ -934,8 +978,12 @@ class PhoneCoreTest {
         override fun markAcked(id: String, gen: String) { recs[id]?.let { if (it.gen == gen) recs[id] = it.copy(env = null) } }
         override fun remove(id: String) { recs.remove(id) }
         override fun cmdResult(cmd: String) = cmds[cmd]?.first
-        override fun saveCmdResult(cmd: String, resultJson: String, ts: Long) { cmds[cmd] = resultJson to ts }
-        override fun pruneCmds(beforeMs: Long) { cmds.entries.removeIf { it.value.second < beforeMs } }
+        override fun saveCmdResult(cmd: String, resultJson: String, ts: Long) { cmds.remove(cmd); cmds[cmd] = resultJson to ts }
+        var prunedTo = -1
+        override fun pruneCmds(keep: Int) {
+            prunedTo = keep
+            while (cmds.size > keep) cmds.remove(cmds.keys.first())
+        }
         val forwards = mutableMapOf<Long, Pair<String, String>>()
         override fun addForward(providerId: Long, rule: String, srcId: String) { forwards[providerId] = rule to srcId }
         override fun forwardOf(providerId: Long) = forwards[providerId]

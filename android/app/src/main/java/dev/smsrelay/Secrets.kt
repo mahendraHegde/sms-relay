@@ -5,11 +5,11 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import dev.smsrelay.core.Envelope
 import dev.smsrelay.core.Pairing
+import dev.smsrelay.core.SecretsBlob
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.json.JSONObject
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -55,13 +55,9 @@ class Secrets private constructor(private val ctx: Context) {
     fun activePairing(now: Long): Pairing? =
         candidate?.takeIf { now < candidateDeadline } ?: pairing
 
+    /** Pair with [code] (or unpair with null) under a new phone identity (see SecretsBlob.pair). */
     @Synchronized
-    fun setPairing(code: String?) = edit {
-        remove("candidate")
-        remove("candidateDeadline")
-        remove("candidateCmd")
-        if (code == null) remove("pairing") else put("pairing", code.trim())
-    }
+    fun setPairing(code: String?) = edit { SecretsBlob.pair(this, code) }
 
     @Synchronized
     fun setCandidate(code: String, deadline: Long, cmd: String) =
@@ -70,17 +66,11 @@ class Secrets private constructor(private val ctx: Context) {
     @Synchronized
     fun commitCandidate() = edit {
         optString("candidate").takeIf { it.isNotEmpty() }?.let { put("pairing", it) }
-        remove("candidate")
-        remove("candidateDeadline")
-        remove("candidateCmd")
+        SecretsBlob.endTrial(this)
     }
 
     @Synchronized
-    fun dropCandidate() = edit {
-        remove("candidate")
-        remove("candidateDeadline")
-        remove("candidateCmd")
-    }
+    fun dropCandidate() = edit { SecretsBlob.endTrial(this) }
 
     /** Persist first; only a durable write changes what the app runs with. */
     private fun edit(change: JSONObject.() -> Unit) {
@@ -102,11 +92,7 @@ class Secrets private constructor(private val ctx: Context) {
     private fun load(): JSONObject {
         val stored = prefs.getString(BLOB, null)
         if (stored != null) return JSONObject(String(decrypt(Envelope.b64d(stored)), Charsets.UTF_8))
-        val rng = SecureRandom()
-        val fresh = JSONObject()
-            .put("sig", Envelope.b64e(Ed25519PrivateKeyParameters(rng).encoded))
-            .put("enc", Envelope.b64e(X25519PrivateKeyParameters(rng).encoded))
-            .put("cid", "srp-" + Envelope.randomHex(8))
+        val fresh = SecretsBlob.fresh()
         save(fresh)
         return fresh
     }

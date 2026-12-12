@@ -4,12 +4,14 @@
 import * as C from "./crypto.js";
 import { Vault } from "./store.js";
 import * as R from "./rules.js";
+import * as P from "./pairing.js";
+import * as O from "./outbox.js";
 
 const HELLO_MS = 60_000; // while the page is visible
 const HELLO_HIDDEN_MS = 5 * 60_000; // tab in the background: every hello wakes the phone, so go slow
 /** The phone counts as online if it answered within 2.5 hello intervals (longer while hidden). */
 const reachableMs = () => 2.5 * (document.hidden ? HELLO_HIDDEN_MS : HELLO_MS);
-const HELLO_MIN_GAP_MS = 15_000; // extra hellos (tab shown again, phone re-announcing) at most this often
+const HELLO_MIN_GAP_MS = 15_000; // hellos beyond the timer (reconnect, tab shown again, phone re-announcing) at most this often
 const HELLO_PROOF_MS = 180_000; // a status counts as proof of life only if it answers a hello this recent
 const PAGE = 500;
 const CMD_EXPIRE_MS = 6.5 * 24 * 3600 * 1000; // phone rejects commands older than 7 days
@@ -57,6 +59,9 @@ let phoneStatus = null;
 let lastSeen = 0; // when a status newer than any before it arrived (replays do not count)
 let heardSinceConnect = false; // a fresh status arrived over the current connection
 let candidate = null; // pair announcement awaiting the user's fingerprint check
+let pairing = P.newPairing(); // answers to the current pairing code (see pairing.js)
+let pairSession = 0; // bumped with every new code, so a late answer to an old one is dropped
+let pairWarning = null; // why the code on screen replaced an earlier one
 let warning = null;
 let filter = "";
 /** The phone's forwarding rule set ({version, rules}) and allowlist ([{n, a}]), as it last reported them. */
@@ -365,18 +370,59 @@ function showSetup() {
     el("h1", {}, "Broker settings"),
     el("p", {}, "From your EMQX Serverless deployment. See the README for the exact steps and access rules."),
     brokerForm({}, "Save and show pairing code", async (b) => {
-      const id = await C.generateIdentity();
-      cfg = {
-        ...b,
-        id: { sigPriv: C.b64e(id.sigPriv), sigPub: C.b64e(id.sigPub), encPriv: C.b64e(id.encPriv), encPub: C.b64e(id.encPub) },
-        phone: null,
-      };
+      cfg = { ...b, id: await newIdentity(), phone: null };
       await vault.put("kv", "config", cfg);
       await loadKeys();
+      resetPairing();
+      pairWarning = null;
       connect();
       showPairing();
     }),
   );
+}
+
+/** New reader keys: every pairing code carries its own. */
+async function newIdentity() {
+  const id = await C.generateIdentity();
+  return { sigPriv: C.b64e(id.sigPriv), sigPub: C.b64e(id.sigPub), encPriv: C.b64e(id.encPriv), encPub: C.b64e(id.encPub) };
+}
+
+function resetPairing() {
+  candidate = null;
+  pairing = P.newPairing();
+  pairSession++;
+}
+
+let replacing = false; // replaceCode under way
+
+/**
+ * Two different phones answered the code, so it cannot be trusted: replace it at once (same broker
+ * settings, new reader keys). Answers to the old code no longer decrypt, and a reload cannot bring
+ * it back, so neither phone can be confirmed.
+ */
+async function replaceCode() {
+  if (replacing) return; // a second conflicting answer while the keys are being replaced
+  replacing = true;
+  try {
+    await replaceKeys();
+  } finally {
+    replacing = false;
+  }
+  pairWarning = "Two different phones answered the previous pairing code, so it was replaced and nothing was paired. "
+    + "Someone else may have had it (a screenshot, a QR scanner or clipboard app); entering it on the phone twice also causes this. "
+    + "Scan this new code on the phone.";
+  // Only if the pairing screen is still up (not, say, the broker settings form, which makes its own code).
+  if (document.querySelector(".pairbox")) showPairing();
+}
+
+async function replaceKeys() {
+  pairSession++; // answers to the old code still in flight are dropped
+  candidate = null;
+  cfg.id = await newIdentity();
+  cfg.phone = null;
+  await vault.put("kv", "config", cfg);
+  await loadKeys();
+  resetPairing(); // and any that slipped in while the keys changed
 }
 
 function pick(obj) {
@@ -428,6 +474,7 @@ function showPairing() {
   const box = el("div", { class: "pairbox" });
   screen(
     el("h1", {}, "Pair the phone"),
+    pairWarning && el("p", { class: "warn" }, pairWarning),
     el("ol", {},
       el("li", {}, "On the phone, open Messages → Settings, tap the version five times, confirm the screen lock, open Relay setup and finish steps 1 to 3."),
       el("li", {}, "Scan this QR with the phone camera (or any QR scanner app), copy the text, paste it in step 4 and tap Pair."),
@@ -450,17 +497,19 @@ async function renderCandidate(box = document.querySelector(".pairbox")) {
   }
   const shown = candidate; // pin exactly the identity whose fingerprint is on screen
   const fp = await C.fingerprint(shown.sigPub, shown.encPub, keys.sigPub, keys.encPub);
-  if (candidate !== shown) return; // a newer announcement replaced it; its own render follows
+  if (candidate !== shown) return; // changed while computing; its own render follows
   box.replaceChildren(
     el("p", {}, "Phone found. Fingerprint:"),
     el("p", { class: "fingerprint" }, fp),
     el("button", {
       on: {
         click: async () => {
+          if (candidate !== shown) return renderCandidate(box); // the code was replaced meanwhile
           cfg.phone = { sigPub: C.b64e(shown.sigPub), encPub: C.b64e(shown.encPub) };
           cfg.pairedAt = Date.now();
           await vault.put("kv", "config", cfg);
-          candidate = null;
+          resetPairing();
+          pairWarning = null;
           sendHello();
           showMain();
         },
@@ -501,7 +550,7 @@ function connect() {
     heardSinceConnect = false;
     recentHellos.clear(); // reconnects too: proofs never span connections
     cl.subscribe(`${cfg.prefix}/up`, { qos: 1 }, (err) => {
-      if (!err && cl === client) sendHello();
+      if (!err && cl === client) helloAfterConnect(cl);
     });
     refresh();
   });
@@ -544,6 +593,21 @@ function cmd(t, extra = {}) {
 }
 
 let lastHelloSent = 0;
+let connectHelloTimer = null;
+
+/**
+ * Every (re)connect needs a hello of its own (proofs never span connections), but a flapping link
+ * reconnects every 5 s and each hello wakes the phone: within HELLO_MIN_GAP_MS of the last one,
+ * send it when the gap is over instead, once for however many reconnects came in between.
+ */
+function helloAfterConnect(cl) {
+  clearTimeout(connectHelloTimer);
+  const wait = HELLO_MIN_GAP_MS - (Date.now() - lastHelloSent);
+  if (wait <= 0) return sendHello();
+  connectHelloTimer = setTimeout(() => {
+    if (cl === client) sendHello();
+  }, wait);
+}
 
 /** Each hello wakes the phone; [extra] hellos outside the schedule are throttled. */
 async function sendHello({ extra = false } = {}) {
@@ -557,12 +621,12 @@ async function sendHello({ extra = false } = {}) {
   recentHellos.set(hello.cmd, Date.now());
   for (const [c, at] of recentHellos) if (Date.now() - at > HELLO_PROOF_MS) recentHellos.delete(c);
   await publish(hello);
-  for (const [id, c] of pending) {
-    if (Date.now() - c.payload.ts > CMD_EXPIRE_MS) {
-      await expire(id, c);
-      continue;
-    }
-    await publish(c.payload); // same cmd id: the phone answers repeats from its log
+  // Oldest first and a few at a time (see outbox.js); the rest go with later hellos.
+  const { expire: old, send } = O.forHello(pending.values(), Date.now(), CMD_EXPIRE_MS);
+  for (const c of old) await expire(c.payload.cmd, c);
+  for (const c of send) {
+    // Same cmd id: the phone answers repeats from its log. Not sent (connection gone): still waiting.
+    if (await publish(c.payload)) c.sentAt = Date.now();
   }
   refresh();
 }
@@ -588,7 +652,8 @@ async function queueCommand(payload, msgUpdates = [], meta = {}) {
   await vault.batch([{ store: "cmds", key: payload.cmd, value: c }, ...msgUpdates.map((m) => ({ store: "msgs", key: m.id, value: m }))]);
   pending.set(payload.cmd, c);
   for (const m of msgUpdates) msgs.set(m.id, m);
-  await publish(payload);
+  // Straight away unless older ones still wait (a bulk delete): then in turn, with the next hellos.
+  if (O.sendNow([...pending.values()], c) && (await publish(payload))) c.sentAt = Date.now();
 }
 
 /** Acknowledge exactly the copy we stored (id + delivery generation). */
@@ -671,12 +736,14 @@ async function onUp(env) {
 }
 
 async function onPair(env) {
+  const session = pairSession;
   let m;
   try {
     m = await C.open(env, C.KIND_PAIR, null, keys.encKey, keys.encPub);
   } catch {
     return;
   }
+  if (session !== pairSession) return; // answers a code that has since been replaced
   const sigPub = C.b64d(String(m.sigPub || ""));
   const encPub = C.b64d(String(m.encPub || ""));
   if (sigPub.length !== 32 || encPub.length !== 32) return;
@@ -689,6 +756,9 @@ async function onPair(env) {
     }
     return;
   }
+  const verdict = P.onAnswer(pairing, C.b64e(sigPub) + C.b64e(encPub));
+  if (verdict === "conflict") return replaceCode();
+  if (verdict === "same" && candidate) return; // the same phone announcing again (it repeats every minute)
   candidate = { sigPub, encPub };
   renderCandidate();
 }

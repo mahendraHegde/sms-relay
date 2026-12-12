@@ -65,7 +65,8 @@ interface RelayStore {
     fun remove(id: String)
     fun cmdResult(cmd: String): String?
     fun saveCmdResult(cmd: String, resultJson: String, ts: Long)
-    fun pruneCmds(beforeMs: Long)
+    /** Keep only the [keep] most recently saved command results (by order of saving, not by any clock). */
+    fun pruneCmds(keep: Int)
     /** Ids of records that vanished on the phone (deleted there, draft replaced) and the reader must hear about. */
     fun addGone(id: String)
     fun gonePending(limit: Int): List<String>
@@ -143,7 +144,6 @@ class PhoneCore(
         const val META_PAIRED_AT = "paired_at"
         const val META_LAST_REBROKER = "last_rebroker"
         const val META_RECONCILED = "reconciled_at"
-        const val META_MAX_CMD_TS = "max_cmd_ts"
         const val META_RULES = "rules"
         const val META_ALLOW = "allowlist"
         const val META_FWD_LOG = "fwd_log"
@@ -169,8 +169,14 @@ class PhoneCore(
         const val BACKFILL_LIMIT = 5000
         const val MAX_AGE_MS = 7L * 24 * 3600 * 1000
         const val MAX_SKEW_MS = 24L * 3600 * 1000
-        /** Must exceed MAX_AGE_MS + MAX_SKEW_MS, or a pruned command could be replayed while still in its window. */
-        const val CMD_RETENTION_MS = 9L * 24 * 3600 * 1000
+        /**
+         * Command results kept, by count rather than age: a command whose result is still here is
+         * answered from it, never run again, whatever the clock says. By age, a clock set back
+         * could bring a long-pruned command into its 7-day window again (and a high-water mark of
+         * command times, the other cure, lets someone who fakes both clocks lock the reader out).
+         * Results are small; this is years of ordinary use, and only the reader can add to it.
+         */
+        const val CMD_KEEP = 2000
 
         /**
          * Whether an accepted command makes a trial broker permanent: only a hello in which the
@@ -178,6 +184,13 @@ class PhoneCore(
          */
         fun confirmsMove(msg: JSONObject?, candidateCmd: String): Boolean =
             msg != null && candidateCmd.isNotEmpty() && msg.optString("t") == "hello" && msg.optString("moved") == candidateCmd
+        /**
+         * Whether [msg] (onDown's result) proves the reader reaches us over this connection now: only a
+         * hello, which onDown accepts once and only while recent. Other commands stay valid for days
+         * and the broker sees them all, so it could replay one to fake a working path (and keep our
+         * retry backoff short); their effects are idempotent, their arrival proves nothing.
+         */
+        fun provesPath(msg: JSONObject?): Boolean = msg?.optString("t") == "hello"
         /** Longest contact name relayed with a message. */
         const val MAX_NAME = 64
         /** Largest sms JSON before padding; leaves room under Envelope's 64 KiB ceiling. */
@@ -418,10 +431,7 @@ class PhoneCore(
             return
         }
         if (store.getMeta(META_READER_SEEN) != "1") publishPair()
-        // Prune by the newest command time seen, not only our clock: a clock pushed forward and back
-        // again must not drop log entries for commands that are still replayable.
-        val newest = store.getMeta(META_MAX_CMD_TS)?.toLongOrNull() ?: now()
-        store.pruneCmds(minOf(now(), newest) - CMD_RETENTION_MS)
+        store.pruneCmds(CMD_KEEP)
         // No unsolicited status: the reader only trusts answers to its own hellos.
         if (readerListening()) flush(onlyNew = true)
     }
@@ -447,7 +457,6 @@ class PhoneCore(
             return null
         }
         if (store.getMeta(META_READER_SEEN) != "1") store.setMeta(META_READER_SEEN, "1")
-        if (ts > (store.getMeta(META_MAX_CMD_TS)?.toLongOrNull() ?: 0)) store.setMeta(META_MAX_CMD_TS, ts.toString())
 
         when (msg.optString("t")) {
             "hello" -> {

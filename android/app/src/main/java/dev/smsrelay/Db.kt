@@ -155,8 +155,11 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "relay.db", null, 5), RelayStore 
         writableDatabase.execSQL("INSERT OR REPLACE INTO cmds (cmd, result, ts) VALUES (?, ?, ?)", arrayOf<Any>(cmd, resultJson, ts))
     }
 
-    override fun pruneCmds(beforeMs: Long) {
-        writableDatabase.delete("cmds", "ts < ?", arrayOf(beforeMs.toString()))
+    override fun pruneCmds(keep: Int) {
+        // rowid grows with every save (INSERT OR REPLACE gives a new one): newest saves last.
+        writableDatabase.execSQL(
+            "DELETE FROM cmds WHERE rowid NOT IN (SELECT rowid FROM cmds ORDER BY rowid DESC LIMIT ?)", arrayOf<Any>(keep),
+        )
     }
 
     override fun getMeta(key: String): String? =

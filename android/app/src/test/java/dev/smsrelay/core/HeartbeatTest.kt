@@ -162,6 +162,36 @@ class HeartbeatTest {
         assertEquals(1L, h.nextRetryMs() / min)
     }
 
+    @Test fun aConnectionThatStayedUpTenMinutesResetsTheBackoff() {
+        val h = hb()
+        repeat(4) { h.nextRetryMs() } // next wait would be 15 minutes
+        h.onConnected()
+        clock += 9 * min // dropped before its first (long) ping and before 10 minutes: no proof
+        h.onLost()
+        assertEquals(15L, h.nextRetryMs() / min)
+        h.onConnected()
+        clock += 10 * min
+        h.onLost()
+        assertEquals(1L, h.nextRetryMs() / min)
+        assertEquals(2L, h.nextRetryMs() / min) // a failed attempt after it climbs again
+    }
+
+    @Test fun smsMayCutABackoffShortOnlyOncePerGap() {
+        assertFalse(Heartbeat.smsMayRetry(2 * min - 1, 0)) // an attempt under way, or one just failed
+        assertTrue(Heartbeat.smsMayRetry(2 * min, 0))
+        assertFalse(Heartbeat.smsMayRetry(15 * min - 1, 30 * min)) // long backoff: half of it
+        assertTrue(Heartbeat.smsMayRetry(15 * min, 30 * min))
+    }
+
+    @Test fun aCapDatedFarAheadExpiresAWeekFromNow() {
+        // Written while the clock ran a year ahead.
+        store.setMeta("heartbeat_wifi", """{"level":1,"ceiling":1,"ceilingUntil":${clock + 365L * 24 * 3600 * 1000}}""")
+        val h = hb()
+        assertFalse(survive(h, 3)) // capped at 8 minutes for now
+        clock += Heartbeat.CEILING_MS
+        assertTrue(survive(h, 3)) // a week later it may climb again, not a year later
+    }
+
     @Test fun trafficProvesTheIntervalSoADropDoesNotLowerIt() {
         val h = hb()
         survive(h, 3) // -> 8

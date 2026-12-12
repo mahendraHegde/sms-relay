@@ -18,6 +18,7 @@ import dev.smsrelay.core.Keys
 import dev.smsrelay.core.Pairing
 import dev.smsrelay.core.PhoneCore
 import dev.smsrelay.core.ProviderSms
+import dev.smsrelay.core.StallBackoff
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -38,7 +39,7 @@ object Relay {
     private const val PAIR_ALARM = 3
     private const val CONNECT_ALARM = 4
     private const val JOURNAL_ALARM = 5
-    /** Largest envelope plus framing; reader commands are far smaller. */
+    /** Largest envelope plus framing; reader commands are far smaller. (MqttLimitStream refuses packets over 80 KiB.) */
     private const val MAX_DOWN_BYTES = 70 * 1024
     private const val MAX_QUEUED_CMDS = 32
     private val queuedCmds = java.util.concurrent.atomic.AtomicInteger()
@@ -55,14 +56,22 @@ object Relay {
     private var retryNotBefore = 0L
     /** When the last connect attempt started (elapsedRealtime). */
     private var lastAttemptAt = Long.MIN_VALUE / 2
-    /** An incoming SMS may cut a backoff short, but at most once per max(this, half the backoff). */
-    private const val SMS_RETRY_GAP_MS = 2 * 60_000L
     private var lastBackoffMs = 0L
+    /**
+     * A fresh reason to try (new network, internet back, the user; not an SMS, see saveIncoming)
+     * arrived while an attempt was in flight: if that attempt fails, try once more at once instead of
+     * taking a backoff step.
+     */
+    private var retryOnFail = false
+    /** Waits after publishes stall on connection after connection (survives rebuilds; reset with the broker). */
+    private val stalls = StallBackoff()
+    /** After an unexpected failure (database, keystore) in the connect path: keep the alarm chain alive. */
+    private const val FAILURE_RETRY_MS = 5 * 60_000L
     /** Pairing announcements so far; the re-announce chain slows down after half an hour. */
     private var announces = 0
     private val journalLock = Any()
     private var core: PhoneCore? = null
-    private var mqtt: MqttTransport? = null
+    @Volatile private var mqtt: MqttTransport? = null
     /** Network kind ("wifi"/"cell"/"other") the current connection was made on. */
     private var connectedOn: String? = null
     private val startedAt = SystemClock.elapsedRealtime()
@@ -115,10 +124,17 @@ object Relay {
         runCatching { dev.smsrelay.ui.Notifier.incoming(ctx, saved) }
         onExec(ctx, 10_000, "sms") {
             ensure(ctx)?.onRow(saved)
-            // Offline: an SMS (often an OTP) is worth an attempt even during a long backoff, but SMS
-            // senders must not be able to drive more than one handshake per SMS_RETRY_GAP_MS.
-            val gap = maxOf(SMS_RETRY_GAP_MS, lastBackoffMs / 2)
-            if (!connected() && (backoffOver() || SystemClock.elapsedRealtime() - lastAttemptAt >= gap)) checkNow(ctx, now = true)
+            if (connected()) {
+                // Connected, but nothing heard for minutes: the path may have died silently (a NAT
+                // dropped it). Find out now, not at the next keep-alive ping up to an hour away.
+                mqtt?.probeIfQuiet()
+            } else {
+                // Only within its rate limit may an SMS skip a backoff (now), including the one a hung
+                // attempt takes when replaced, and never does it line up a retry behind an attempt in
+                // flight (retryOnFail). Otherwise it just runs the check that was due anyway.
+                val due = Heartbeat.smsMayRetry(SystemClock.elapsedRealtime() - lastAttemptAt, lastBackoffMs)
+                if (due || backoffOver()) checkNow(ctx, now = due, retryIfFails = false)
+            }
         }
     }
 
@@ -164,16 +180,18 @@ object Relay {
      */
     fun internetBack(ctx: Context, replaceLive: Boolean) = onExec(ctx, 30_000, "internet") {
         val now = SystemClock.elapsedRealtime()
-        if (replaceLive && connected() && now - lastInternetRebuild >= INTERNET_REBUILD_GAP_MS) {
+        val rebuilt = replaceLive && connected() && now - lastInternetRebuild >= INTERNET_REBUILD_GAP_MS
+        if (rebuilt) {
             lastInternetRebuild = now
             rebuild(ctx)
         }
-        checkNow(ctx, now = true)
+        // The attempt rebuild just started is this event's answer, not one it arrived during.
+        checkNow(ctx, now = true, retryIfFails = !rebuilt)
     }
 
     private var lastInternetRebuild = -INTERNET_REBUILD_GAP_MS
     private const val INTERNET_REBUILD_GAP_MS = 5 * 60_000L
-    private val CONNECTION_ERRORS = setOf("connect", "subscribe", "lost", "ping")
+    private val CONNECTION_ERRORS = setOf("connect", "subscribe", "lost", "ping", "stalled")
 
     /** Forwarding screen (behind the screen lock): current rules and allowlist. */
     fun forwarding(ctx: Context, done: (Rules.RuleSet?, List<Allowlist.Entry>) -> Unit) = exec.execute {
@@ -198,9 +216,8 @@ object Relay {
     fun repair(ctx: Context, code: String?, done: (Throwable?) -> Unit) = exec.execute {
         val r = runCatching {
             if (code != null) Pairing.parse(code) // validate before touching anything
-            mqtt?.close()
-            mqtt = null
-            core = null
+            dropTransport()
+            stalls.reset()
             val database = database(ctx)
             database.wipe()
             heartbeats.clear() // their state lived in the wiped table
@@ -220,8 +237,12 @@ object Relay {
      * Reconnect if needed, then reconcile. [now]: the caller has a fresh reason to try (a new network,
      * internet back, an SMS, the user), so skip the backoff, including the one a hung attempt would add.
      */
-    private fun checkNow(ctx: Context, now: Boolean = false) {
-        if (now) retryNotBefore = 0
+    private fun checkNow(ctx: Context, now: Boolean = false, retryIfFails: Boolean = now) {
+        if (now) {
+            retryNotBefore = 0
+            // An attempt already under way gets this reason only if it succeeds; see retryOnFail.
+            if (retryIfFails && mqtt?.connectingNow() == true) retryOnFail = true
+        }
         // Connecting comes first and on its own: nothing in reconcile may keep the phone offline,
         // because being reachable is what lets the reader see and fix problems.
         val c = runCatching {
@@ -232,20 +253,26 @@ object Relay {
                 // we die in between, a stale marker is harmless, a stale candidate is not.
                 database(ctx).setMeta(PhoneCore.META_LAST_REBROKER, "")
                 secrets.dropCandidate()
+                stalls.reset()
                 rebuild(ctx)
             }
             val t = mqtt
             val hung = t?.stuckReason()
             if (t != null && hung != null) {
-                // A hung attempt counts as a failure: drop it and back off like any other (unless [now]).
-                t.close()
-                mqtt = null
-                core = null
+                // A hung attempt counts as a failure: drop it and back off like any other (unless [now]
+                // or a fresh reason arrived while it hung, see retryOnFail).
+                val tryAgainNow = now || retryOnFail
+                dropTransport()
                 // After close(): closing fails the pending tokens, whose callbacks would overwrite it.
                 lastError = "$hung: timed out"
                 val hb = heartbeat(ctx, connectedOn ?: networkKind(ctx))
                 hb.onConnectFailed() // a hang right after a climb may be the broker refusing it
-                if (!now) backOff(ctx, hb.nextRetryMs())
+                if (!tryAgainNow) backOff(ctx, hb.nextRetryMs())
+            } else if (t != null && t.silentTooLong()) {
+                // Connected on paper, but the broker has been silent past its own deadline: the pings
+                // stopped or went unanswered without anyone noticing. Start over.
+                rebuild(ctx)
+                lastError = "lost: no traffic"
             }
             if (backoffOver()) {
                 // Not connected and no attempt in flight: start from a fresh transport, so keep-alive,
@@ -255,10 +282,12 @@ object Relay {
             }
             // Connected but the subscribe has not been confirmed: look again shortly.
             if (mqtt?.awaitingSubscribe() == true) wakeCheckIn(ctx, CONNECT_ALARM, 40_000)
+            // A replaced connection may have taken the shared ping alarm: make sure ours is armed.
+            if (connected()) mqtt?.keepPinging()
             core
         }.onFailure {
             fail("connect", it)
-            backOff(ctx, 5 * 60_000L) // keep the alarm chain alive; don't wait for the watchdog
+            backOff(ctx, FAILURE_RETRY_MS) // keep the alarm chain alive; don't wait for the watchdog
         }.getOrNull()
         // The inbox comes first, paired or not: a journaled SMS must reach the provider either way.
         runCatching { drainJournal(ctx, c) }.onFailure { fail("journal", it) }
@@ -320,13 +349,29 @@ object Relay {
         wakeCheckIn(ctx, RETRY_ALARM, ms)
     }
 
-    /** Drop the current connection and core and build them again from the active pairing. */
-    private fun rebuild(ctx: Context) {
+    /**
+     * Close the current connection and forget it and its core. A pending reason to retry
+     * (retryOnFail) belonged to it: whatever comes next is the answer to it.
+     */
+    private fun dropTransport() {
         mqtt?.close()
         mqtt = null
         core = null
-        ensure(ctx)
-        connect(ctx)
+        retryOnFail = false
+    }
+
+    /** Drop the current connection and core and build them again from the active pairing. */
+    private fun rebuild(ctx: Context) {
+        dropTransport()
+        // Callers outside checkNow have no other net: without this a failure here (database,
+        // keystore) would leave no transport and no alarm until the 6-hourly watchdog.
+        runCatching {
+            ensure(ctx)
+            connect(ctx)
+        }.onFailure {
+            fail("connect", it)
+            backOff(ctx, FAILURE_RETRY_MS)
+        }
     }
 
     private fun heartbeat(ctx: Context, kind: String): Heartbeat =
@@ -373,16 +418,27 @@ object Relay {
         // Alarms do not survive a reboot: make sure a running broker trial still ends on time.
         if (onTrial) wakeCheckIn(appCtx, TRIAL_ALARM, secrets.candidateDeadline - now + 5_000)
         fun current() = mqtt === transport
+        /** Relay saw this connection up (onConnected ran): only then can Heartbeat learn from its loss. */
+        var seenUp = false
 
-        transport.onError = { lastError = it }
+        // A replaced connection's late failures are not news. (Failures from inside close() still
+        // count, since mqtt is cleared after it: the callers that close set lastError afterwards.)
+        transport.onError = { if (current()) lastError = it }
         transport.onConnected = { w ->
             exec.execute {
                 try {
-                    if (current()) {
+                    // Still up: Paho can deliver the SUBACK alongside the loss, so this may run after
+                    // onLost/onConnectFailed already armed the retry. Cancelling it then would leave a
+                    // dead connection with nothing scheduled. (Paho marks itself disconnected before
+                    // reporting a loss, so a loss handled first is always seen here.)
+                    if (current() && transport.isConnected()) {
+                        seenUp = true
                         retryNotBefore = 0
+                        retryOnFail = false
                         // Clear only connection errors; a journal or reconcile failure stays visible.
                         if (lastError?.substringBefore(':') in CONNECTION_ERRORS) lastError = null
                         cancelCheckIn(appCtx, CONNECT_ALARM) // resolved: no deadline check needed
+                        cancelCheckIn(appCtx, RETRY_ALARM) // an early recovery: the pending retry would only wake us
                         hb.onConnected()
                         c.onConnected() // announces once if pairing is unfinished
                         // ...and keep announcing until the reader has spoken (after a reboot mid-setup
@@ -409,12 +465,22 @@ object Relay {
                 }
             }
         }
+        transport.onProbe = { ok ->
+            if (!ok) onExec(appCtx, 10_000, "probe") {
+                if (!current()) return@onExec
+                // Unlike a scheduled ping this says nothing about the keep-alive interval (the path
+                // had not been idle that long), so Heartbeat does not learn from it.
+                rebuild(appCtx)
+                lastError = "ping: no answer"
+            }
+        }
         transport.onLost = {
             onExec(appCtx, 5_000, "lost") {
                 if (current()) {
                     // A drop caused by the network itself changing (router died, Wi-Fi to mobile) says
-                    // nothing about this network's NAT timeout: don't learn from it.
-                    if (!onBattery && networkKind(appCtx) == kind) hb.onLost()
+                    // nothing about this network's NAT timeout: don't learn from it. Nor from a connection
+                    // we never saw up: Heartbeat would judge it by the previous connection's state.
+                    if (!onBattery && seenUp && networkKind(appCtx) == kind) hb.onLost()
                     backOff(appCtx, hb.nextRetryMs())
                 }
             }
@@ -424,12 +490,31 @@ object Relay {
                 if (current()) {
                     cancelCheckIn(appCtx, CONNECT_ALARM)
                     hb.onConnectFailed()
-                    backOff(appCtx, hb.nextRetryMs())
+                    if (retryOnFail) {
+                        // At most one extra attempt per real event, never a loop: rebuild clears the flag.
+                        retryNotBefore = 0
+                        rebuild(appCtx)
+                    } else {
+                        backOff(appCtx, hb.nextRetryMs())
+                    }
                 }
             }
         }
+        transport.onAcked = { stalls.onAck() } // acks work (on any connection): the next stall is a first one
         // A publish was not acknowledged: the connection is dead even though TCP thinks not.
-        transport.onStalled = { onExec(appCtx, 10_000, "stalled") { if (current()) rebuild(appCtx) } }
+        transport.onStalled = {
+            onExec(appCtx, 10_000, "stalled") {
+                if (!current()) return@onExec
+                val waitMs = stalls.onStall()
+                if (waitMs == 0L) {
+                    rebuild(appCtx)
+                } else {
+                    dropTransport()
+                    lastError = "stalled: no acks"
+                    backOff(appCtx, waitMs)
+                }
+            }
+        }
         transport.onMessage = onMessage@{ bytes ->
             // Admission before any wake lock or queueing: anyone who can publish to our topic could
             // otherwise pile up unsigned garbage. Commands are small and few; drop what cannot be one.
@@ -438,11 +523,13 @@ object Relay {
             onExec(appCtx, 10_000, "cmd") {
                 queuedCmds.decrementAndGet()
                 if (!current()) return@onExec // queued by a connection we have since replaced
-                hb.onTraffic()
                 // Commit a trial broker only when the reader says it has received our status here and
                 // names this move: both directions work, and a command replayed from the old broker
                 // cannot carry that (the reader adds it only after hearing us here).
                 val msg = c.onDown(bytes)
+                // Only a fresh hello proves the path: junk from anyone who can publish to our topic, or
+                // a command the broker replays, could otherwise keep the retry backoff at one minute.
+                if (PhoneCore.provesPath(msg)) hb.onTraffic()
                 val s = Secrets.get(appCtx)
                 if (onTrial && core === c && s.candidate != null && PhoneCore.confirmsMove(msg, s.candidateCmd)) {
                     s.commitCandidate()
@@ -462,6 +549,7 @@ object Relay {
         if (cand != null && cand.sameBroker(target)) return // already on trial there
         if (cand == null && current.sameBroker(target)) return // already there
         secrets.setCandidate(code, System.currentTimeMillis() + TRIAL_MS, moveCmd)
+        stalls.reset()
         rebuild(ctx)
         // An alarm, not an executor timer: executor time stops while the CPU sleeps.
         wakeCheckIn(ctx, TRIAL_ALARM, TRIAL_MS + 5_000)

@@ -29,6 +29,16 @@ class Heartbeat(
         /** Keep-alive on battery: Doze only lets allow-while-idle alarms fire every ~9-15 minutes. */
         const val BATTERY_SEC = 15 * 60
         const val CEILING_MS = 7L * 24 * 3600 * 1000
+        /** A connection that stayed up this long worked, pings or not: the retry backoff starts over. */
+        const val STABLE_MS = 10 * 60_000L
+        const val SMS_RETRY_GAP_MS = 2 * 60_000L
+
+        /**
+         * Offline, an incoming SMS (often an OTP) is worth an attempt even during a long backoff, but
+         * SMS senders must not be able to drive more than one handshake per max([SMS_RETRY_GAP_MS],
+         * half the backoff), measured from the start of the last attempt.
+         */
+        fun smsMayRetry(sinceAttemptMs: Long, backoffMs: Long): Boolean = sinceAttemptMs >= maxOf(SMS_RETRY_GAP_MS, backoffMs / 2)
     }
 
     private var level = 0
@@ -38,6 +48,8 @@ class Heartbeat(
     private var ceilingUntil = 0L
     private var failures = 0
     private var connectedAt = 0L
+    /** When the last connection came up, until the next retry is computed (onLost clears connectedAt first). */
+    private var upSince = 0L
     private var goodPings = 0
     private var proven = false
     /** Drops before the first ping at the current, not yet proven level (a broker clamping keep-alive). */
@@ -52,7 +64,8 @@ class Heartbeat(
                 // Anything out of range is treated as no state: start again from the bottom.
                 level = j.optInt("level", 0).takeIf { it in 0..top } ?: 0
                 ceiling = j.optInt("ceiling", top).takeIf { it in 0..top } ?: top
-                ceilingUntil = j.optLong("ceilingUntil", 0)
+                // Set while the clock ran ahead, a far-future date would pin the cap (more pings) for good.
+                ceilingUntil = j.optLong("ceilingUntil", 0).coerceAtMost(now() + CEILING_MS)
             }
         }
     }
@@ -69,6 +82,7 @@ class Heartbeat(
     fun onConnected() {
         climbPending = false
         connectedAt = now()
+        upSince = connectedAt
         goodPings = 0
         proven = false
     }
@@ -134,12 +148,15 @@ class Heartbeat(
     }
 
     /**
-     * A connect attempt failed, or a connection dropped before proving itself; returns how long to
-     * wait before the next attempt. Resets only once a connection has carried a ping or traffic, so a
-     * broker that accepts and immediately drops us is not retried every minute forever.
+     * A connect attempt failed, or a connection dropped; returns how long to wait before the next
+     * attempt. Resets only once a connection has carried a ping or traffic or stayed up [STABLE_MS],
+     * so a broker that accepts and immediately drops us is not retried every minute forever, while
+     * drops hours apart (before a long keep-alive's first ping) do not climb to 30-minute waits.
      */
     @Synchronized
     fun nextRetryMs(): Long {
+        if (upSince > 0 && now() - upSince >= STABLE_MS) failures = 0
+        upSince = 0
         val m = RETRY_MIN[failures.coerceAtMost(RETRY_MIN.size - 1)]
         failures++
         return m * 60_000L

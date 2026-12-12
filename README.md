@@ -25,10 +25,11 @@ running a server.
 |---|---|
 | The broker operator | Ciphertext padded to fixed sizes, timing, the IP addresses of the phone and reader, topic names |
 | Anyone with the broker passwords or topic names | The same; replays do nothing, and nothing can be forged without the reader's private key |
-| Other apps on the phone, the phone vendor, Google | Nothing from this app (backups disabled, no exported data). Turn off the vendor's own SMS backup/sync (below) |
+| Other apps on the phone, the phone vendor, Google | Nothing from this app (backups disabled, no exported data). Apps you grant SMS or notification access read your messages, as with any SMS app. Turn off the vendor's own SMS backup/sync (below) |
+| Someone who sees the locked phone | "New message" only: notifications show the sender and text once the phone is unlocked (also set the lock screen to hide notification content, see "Phone settings" below, for the moments the app is not running) |
 | Someone with the unlocked phone in hand | Everything on it. Keep a screen lock |
 | Someone with your browser storage or reader backup file | Nothing without the reader passphrase |
-| Someone with the unlocked reader (or its keys) | Every relayed message; can delete messages and change forwarding rules, but can only forward to numbers that were also approved on the phone behind its screen lock |
+| Someone with the unlocked reader (or its keys) | Every message on the phone (the reader can fetch past ones too); can delete messages and change forwarding rules, but can only forward to numbers that were also approved on the phone behind its screen lock |
 
 ## Setup
 
@@ -103,7 +104,9 @@ creates the reader's keys and shows a pairing QR code. It refuses to run inside 
 
 - Turn off cloud backup/sync of SMS (Google backup, and the vendor's own message sync if any);
   otherwise the phone itself uploads your messages.
-- Lock screen: hide notification content.
+- Lock screen: hide notification content. The app itself shows only "New message" while the phone
+  is locked, but it cannot while it is not running, and with many unread conversations Android may
+  skip some of its updates until the screen next turns on.
 - Grant the battery exemption (step 3). Vendor battery managers kill background apps
   aggressively; see <https://dontkillmyapp.com> for your phone's settings (typically: allow
   autostart, set the battery saver to "No restrictions", lock the app in recents).

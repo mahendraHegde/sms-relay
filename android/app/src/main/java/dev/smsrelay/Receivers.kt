@@ -74,7 +74,12 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                if (Secrets.get(ctx).pairing != null) RelayService.start(ctx)
+                // Never throw here: a crash at boot leaves nothing running until someone opens the app.
+                // Secrets unreadable: start anyway, Relay backs off and retries.
+                if (runCatching { Secrets.get(ctx).pairing == null }.getOrDefault(false)) return
+                // Refused (Android allows it after boot or an update, but a vendor may not): at least
+                // connect and arm the relay's alarms, which start the service once allowed.
+                runCatching { RelayService.start(ctx) }.onFailure { Relay.check(ctx) }
             }
         }
     }

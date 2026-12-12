@@ -40,11 +40,17 @@ class RelayService : Service() {
     }
 
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    /** Android would not let us into the foreground; this instance only hands over to the alarms. */
+    private var refused = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        armWatchdog()
+        // Message text off the lock screen, for as long as the process lives: also when Android refuses
+        // the foreground below (the process stays up a while, and messages still arrive).
+        dev.smsrelay.ui.Notifier.watchScreen(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, getString(R.string.sync_channel), NotificationManager.IMPORTANCE_MIN))
         val n = Notification.Builder(this, CHANNEL)
@@ -53,10 +59,22 @@ class RelayService : Service() {
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
-        } else {
-            startForeground(1, n)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+            } else {
+                startForeground(1, n)
+            }
+        } catch (e: Exception) {
+            // Android 12+ refuses a foreground start from the background, e.g. when it restarts this
+            // sticky service after a battery manager killed us and the battery exemption is missing.
+            // Crashing would repeat on every restart until Android stopped starting the app at all.
+            // Instead: connect without the service, and let the alarms (retry, ping, watchdog) start
+            // it again once Android allows it.
+            refused = true
+            Relay.check(this)
+            stopSelf()
+            return
         }
 
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -89,7 +107,9 @@ class RelayService : Service() {
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(cb)
         netCallback = cb
+    }
 
+    private fun armWatchdog() {
         val pi = WakeReceiver.pendingIntent(this, WATCHDOG_ALARM)
         getSystemService(AlarmManager::class.java).setInexactRepeating(
             AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -102,8 +122,9 @@ class RelayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (Secrets.get(this).pairing == null) {
-            // Nothing to relay: do not hold the wake lock and notification for nothing.
+        // Refused the foreground (see onCreate), or nothing to relay: do not hold the notification for
+        // nothing. Unreadable secrets (keystore trouble) are no reason to stop: Relay backs off and retries.
+        if (refused || runCatching { Secrets.get(this).pairing == null }.getOrDefault(false)) {
             stopSelf()
             return START_NOT_STICKY
         }
